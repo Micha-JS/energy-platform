@@ -3,53 +3,49 @@
 [![CI](https://github.com/Micha-JS/energy-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Micha-JS/energy-platform/actions/workflows/ci.yml)
 [![dbt docs](https://img.shields.io/badge/dbt%20docs-live-ff694b)](https://micha-js.github.io/energy-platform/)
 
-German day-ahead market data + real PV/battery telemetry (Fenecon Home 10, 8.8 kWp /
-14 kWh) → warehouse → dbt marts → battery dispatch optimizer → ML forecasts → dashboard.
+**Is it worth letting a forecast decide when a home battery charges?** This data platform tests
+that for a household on the German electricity market. Dagster loads day-ahead prices and weather
+into Postgres, dbt turns them into tested marts, and a battery optimizer and machine-learning
+forecasts run on top, with a Streamlit dashboard to compare the results.
+
+**In the demo, the answer is no.** Over 60 days, a perfect schedule would have saved only €0.29
+more than simply storing surplus solar power, and planning on forecasts cost more than it saved.
+Prices and historical weather are recorded real data; the household, its solar and battery
+readings, and the weather forecasts are synthetic.
 
 ![Forward-looking dispatch: naive self-consumption vs forecast-driven dispatch vs the hindsight
 optimum, over 60 rolling days of the synthetic demo data](docs/img/regret_three_way.png)
 
-> **Status: M9 — dashboard.** A Streamlit app in `dashboard/`, wired into `docker compose`, with
-> four pages: the hourly energy balance and coverage, the tariff and solar economics, the three-way
-> dispatch comparison, and the forecast evaluation. Its organising constraint is the **mart-only
-> rule**: every number on screen is a column of a dbt mart, and the app computes nothing. That is
-> enforced three ways rather than asserted — the dashboard connects as a `dashboard_ro` role that
-> can read the marts schema and nothing else, an AST guard keeps SQL out of every module but the
-> query layer, and each query declares its columns as data so CI can check them against the
-> warehouse. Two marts were added *because* of the rule, not around it. Details in
-> [Dashboard (M9)](#dashboard-m9). Previously:
->
-> **M8 — forward-looking dispatch.** The milestone where the forecasts meet the optimizer:
-> each Berlin day's battery schedule is planned at that day's decision time from the forecasts
-> available then, and then *executed against what actually happened*. `mart_dispatch_regret` sets the
-> result beside the naive baseline and the hindsight optimum, and the honest answer on synthetic data
-> is that **forecast-driven dispatch captured −965% of the available savings** — it lost money. That
-> is not a bug and it is the most interesting number in the repo: the prize is **€0.29** over sixty
-> days, and acting on forecasts good enough to score 0.18 kWh MAE costs **€2.86**. A day-ahead
-> planner given *perfect* forecasts captures only **6.7%**, so almost none of the shortfall is
-> forecasting's fault — the value simply is not reachable one day at a time. Details in
-> [Forward-looking dispatch (M8)](#forward-looking-dispatch-m8). Previously:
->
-> **M7 — ML forecasting.** Day-ahead hourly PV and load forecasts, evaluated against
-> persistence and seasonal-naive baselines in `mart_forecast_eval`. The deliverable is the
-> *harness*, not an accuracy number: a backtester that provably rejects a leaked feature (four
-> deliberate cheating attempts, plus a positive control), one vintage-selection rule stated once
-> and enforced everywhere, and an observation lag that makes "persistence = yesterday" the lookahead
-> it actually is on this platform. On seeded synthetic data the flat-plate PV model is the *oracle* —
-> it generated the labels — so the mart labels it `role='oracle'` rather than letting it be ranked.
-> Details in [ML forecasting (M7)](#ml-forecasting-m7).
->
-> **M6 — the dispatch optimizer.** A MILP (HiGHS via PuLP) computes the
-> *hindsight-optimal* battery schedule for every covered week under each tariff, using the same
-> `BatteryConfig` the synthetic generator simulates and the same tariff engine the economics marts
-> price with — so `mart_dispatch_comparison` compares four dispatches on identical physics and
-> identical money. Over the two covered weeks the battery is worth **€20–22**, and optimal dispatch
-> adds **€0.36** on top of naive self-consumption. That second number being small is the finding,
-> not a disappointment: see [the headline, honestly](#the-headline-honestly). Property tests assert
-> energy conservation, SoC bounds, and both exclusivities on every solution, and prove the optimum
-> never costs more than a baseline that is feasible for its own problem. CI rebuilds the warehouse,
-> solves, and rebuilds on offline-seeded data, and publishes the
-> [dbt docs site](https://micha-js.github.io/energy-platform/).
+[Quickstart](#quickstart) · [Architecture](#architecture) · [Full results](#forward-looking-dispatch-m8) · [dbt docs](https://micha-js.github.io/energy-platform/)
+
+## Quickstart
+
+Requires [uv](https://docs.astral.sh/uv/), [just](https://github.com/casey/just), and Docker.
+
+```bash
+just install     # install locked dependencies
+just check       # lint + strict type-check + tests
+just demo        # boot the stack -> Dagster :3000, dashboard :8501
+just dbt-seed    # offline demo data into the raw zone
+just warehouse   # build every mart
+just demo-down   # stop and drop the Postgres volume
+```
+
+`just demo` boots the stack detached and prints both URLs. It does **not** load data: the dashboard
+opens in a designed "no data yet" state naming the next two commands, which is where a stranger's
+first click actually lands. Timings measured on the author's machine, and stated separately because
+they differ by two orders of magnitude:
+
+| | |
+| --- | --- |
+| `just demo`, images already built | **~8 s** to a serving dashboard |
+| `just demo` on a fresh clone | **a few minutes** — one `docker build`, almost all of it installing locked dependencies, paid once |
+| `just dbt-seed` + `just warehouse` | **minutes** — offline ingestion, then a dbt build, sixteen model fits and sixty days of MILP |
+
+The last row is why seeding is a separate step and not folded into `just demo`. It could be, and
+then the demo would take minutes and the sixty-second promise would quietly be false; a stack that
+boots in seconds into an honest empty state is the better trade. Both seeding commands are offline —
+recorded fixtures, no API keys.
 
 ## Architecture
 
@@ -819,34 +815,51 @@ Design decisions worth calling out:
 All code, models, and the optimizer are public. Real household telemetry never enters the
 repo — a synthetic sample dataset ships so `just demo` shows the full flow for anyone.
 
-## Quickstart
+## Milestones
 
-Requires [uv](https://docs.astral.sh/uv/), [just](https://github.com/casey/just), and Docker.
+Newest first.
 
-```bash
-just install     # install locked dependencies
-just check       # lint + strict type-check + tests
-just demo        # boot the stack -> Dagster :3000, dashboard :8501
-just dbt-seed    # offline demo data into the raw zone
-just warehouse   # build every mart
-just demo-down   # stop and drop the Postgres volume
-```
+**M9 — dashboard.** A Streamlit app in `dashboard/`, wired into `docker compose`, with
+four pages: the hourly energy balance and coverage, the tariff and solar economics, the three-way
+dispatch comparison, and the forecast evaluation. Its organising constraint is the **mart-only
+rule**: every number on screen is a column of a dbt mart, and the app computes nothing. That is
+enforced three ways rather than asserted — the dashboard connects as a `dashboard_ro` role that
+can read the marts schema and nothing else, an AST guard keeps SQL out of every module but the
+query layer, and each query declares its columns as data so CI can check them against the
+warehouse. Two marts were added *because* of the rule, not around it. Details in
+[Dashboard (M9)](#dashboard-m9).
 
-`just demo` boots the stack detached and prints both URLs. It does **not** load data: the dashboard
-opens in a designed "no data yet" state naming the next two commands, which is where a stranger's
-first click actually lands. Timings measured on the author's machine, and stated separately because
-they differ by two orders of magnitude:
+**M8 — forward-looking dispatch.** The milestone where the forecasts meet the optimizer:
+each Berlin day's battery schedule is planned at that day's decision time from the forecasts
+available then, and then *executed against what actually happened*. `mart_dispatch_regret` sets the
+result beside the naive baseline and the hindsight optimum, and the honest answer on synthetic data
+is that **forecast-driven dispatch captured −965% of the available savings** — it lost money. That
+is not a bug and it is the most interesting number in the repo: the prize is **€0.29** over sixty
+days, and acting on forecasts good enough to score 0.18 kWh MAE costs **€2.86**. A day-ahead
+planner given *perfect* forecasts captures only **6.7%**, so almost none of the shortfall is
+forecasting's fault — the value simply is not reachable one day at a time. Details in
+[Forward-looking dispatch (M8)](#forward-looking-dispatch-m8).
 
-| | |
-| --- | --- |
-| `just demo`, images already built | **~8 s** to a serving dashboard |
-| `just demo` on a fresh clone | **a few minutes** — one `docker build`, almost all of it installing locked dependencies, paid once |
-| `just dbt-seed` + `just warehouse` | **minutes** — offline ingestion, then a dbt build, sixteen model fits and sixty days of MILP |
+**M7 — ML forecasting.** Day-ahead hourly PV and load forecasts, evaluated against
+persistence and seasonal-naive baselines in `mart_forecast_eval`. The deliverable is the
+*harness*, not an accuracy number: a backtester that provably rejects a leaked feature (four
+deliberate cheating attempts, plus a positive control), one vintage-selection rule stated once
+and enforced everywhere, and an observation lag that makes "persistence = yesterday" the lookahead
+it actually is on this platform. On seeded synthetic data the flat-plate PV model is the *oracle* —
+it generated the labels — so the mart labels it `role='oracle'` rather than letting it be ranked.
+Details in [ML forecasting (M7)](#ml-forecasting-m7).
 
-The last row is why seeding is a separate step and not folded into `just demo`. It could be, and
-then the demo would take minutes and the sixty-second promise would quietly be false; a stack that
-boots in seconds into an honest empty state is the better trade. Both seeding commands are offline —
-recorded fixtures, no API keys.
+**M6 — the dispatch optimizer.** A MILP (HiGHS via PuLP) computes the
+*hindsight-optimal* battery schedule for every covered week under each tariff, using the same
+`BatteryConfig` the synthetic generator simulates and the same tariff engine the economics marts
+price with — so `mart_dispatch_comparison` compares four dispatches on identical physics and
+identical money. Over the two covered weeks the battery is worth **€20–22**, and optimal dispatch
+adds **€0.36** on top of naive self-consumption. That second number being small is the finding,
+not a disappointment: see [the headline, honestly](#the-headline-honestly). Property tests assert
+energy conservation, SoC bounds, and both exclusivities on every solution, and prove the optimum
+never costs more than a baseline that is feasible for its own problem. CI rebuilds the warehouse,
+solves, and rebuilds on offline-seeded data, and publishes the
+[dbt docs site](https://micha-js.github.io/energy-platform/).
 
 ## Development
 
